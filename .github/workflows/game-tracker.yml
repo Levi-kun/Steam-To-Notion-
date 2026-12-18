@@ -90,7 +90,8 @@ jobs:
         FORCE_FULL_SYNC: ${{ inputs.force_full_sync || 'false' }}
         PYTHONUNBUFFERED: '1'  # Force immediate output
       run: |
-        # Use the actual script name and ensure logging
+        # Preserve the script's exit code even when piping through tee.
+        set -o pipefail
         python gaming_tracker.py --batch-mode --log-level INFO 2>&1 | tee gaming_tracker.log
         
         # Verify execution completed
@@ -145,6 +146,57 @@ jobs:
             **Logs**: Check the Actions tab for detailed error information.`
           });
           
+  monthly-sync-status:
+    name: Commit monthly sync status
+    needs: sync-gaming-data
+    if: ${{ always() && github.event_name == 'schedule' && needs.sync-gaming-data.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: monthly-sync-status
+      cancel-in-progress: false
+    steps:
+      - name: Checkout latest default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Publish status once per calendar month
+        shell: bash
+        env:
+          SYNC_RESULT: ${{ needs.sync-gaming-data.result }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          month="$(TZ=America/New_York date +%Y-%m)"
+          timestamp="$(TZ=America/New_York date '+%Y-%m-%d %H:%M:%S %Z')"
+          file=SYNC_STATUS.md
+
+          if [[ -f "$file" ]] && grep -Fxq "Reporting month: $month" "$file"; then
+            echo "Monthly status already committed for $month"
+            exit 0
+          fi
+
+          cat > "$file" <<EOF
+          # Steam-to-Notion sync status
+
+          Reporting month: $month
+          - Checked: $timestamp
+          - Sync job result: $SYNC_RESULT
+          - Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          Updated automatically on the first completed scheduled run of each month.
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "$file"
+          git commit -m "chore: record sync status for $month"
+          git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
+
   health-check:
     needs: sync-gaming-data
     runs-on: ubuntu-latest
