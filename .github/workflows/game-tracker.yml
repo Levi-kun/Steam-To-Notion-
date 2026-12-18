@@ -3,14 +3,9 @@ name: Steam Gaming Tracker - Production
 
 on:
   schedule:
-    # Updates 7 times a day!
-    - cron: '0 0 * * *'   # 00:00 UTC
-    - cron: '25 3 * * *'  # 03:25 UTC
-    - cron: '50 6 * * *'  # 06:50 UTC
-    - cron: '15 10 * * *' # 10:15 UTC
-    - cron: '40 13 * * *' # 13:40 UTC
-    - cron: '5 17 * * *'  # 17:05 UTC
-    - cron: '30 20 * * *' # 20:30 UTC
+    # Daily sync at 4:17 AM Eastern, avoiding peak scheduling times.
+    - cron: '17 4 * * *'
+      timezone: 'America/New_York'
   workflow_dispatch:
     inputs:
       include_achievements:
