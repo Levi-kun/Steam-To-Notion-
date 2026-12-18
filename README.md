@@ -56,7 +56,7 @@ python gaming_tracker.py --batch-mode
 
 ### 3. Run it on a schedule (GitHub Actions)
 
-The included workflow (`.github/workflows/game-tracker.yml`) syncs automatically **7 times a day** on `ubuntu-latest` with Python 3.11. To enable it, add these repository secrets under **Settings > Secrets and variables > Actions**:
+The included workflow (`.github/workflows/game-tracker.yml`) syncs automatically **once daily at 4:17 AM Eastern time** on `ubuntu-latest` with Python 3.11. To enable it, add these repository secrets under **Settings > Secrets and variables > Actions**:
 
 | Secret | Value |
 |---|---|
@@ -87,7 +87,7 @@ Logs go to stdout and `gaming_tracker.log`.
 ├── gaming_tracker.py              # Main sync script (async batch processor)
 ├── requirements.txt               # Python dependencies
 └── .github/workflows/
-    └── game-tracker.yml           # Scheduled sync: 7x daily + manual trigger
+    └── game-tracker.yml           # Scheduled sync: daily + manual trigger
 ```
 
 ## Notes
