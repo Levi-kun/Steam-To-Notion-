@@ -359,40 +359,80 @@ class BatchGameProcessor:
         logger.debug(f"Valid game: {game_details.get('name', 'Unknown')} passed all checks")
         return True
     
-    async def get_existing_games_async(self) -> Dict[int, str]:
-        """Asynchronously fetch existing games from Notion"""
+    async def query_notion_games_page(self, payload: Dict) -> Dict:
+        """Retry transient read failures; never turn a failed lookup into an empty page."""
         url = f"https://api.notion.com/v1/databases/{self.notion_database_id}/query"
-        existing_games = {}
-        has_more = True
-        start_cursor = None
-        
-        try:
-            while has_more:
-                payload = {"page_size": 100}
-                if start_cursor:
-                    payload["start_cursor"] = start_cursor
-                
+        for attempt in range(self.MAX_RETRIES):
+            retry_delay = 2 ** attempt
+            try:
                 async with self.notion_session.post(url, json=payload) as response:
                     if response.status == 200:
-                        data = await response.json()
-                        for page in data.get('results', []):
-                            properties = page.get('properties', {})
-                            app_id_prop = properties.get('App ID', {})
-                            if app_id_prop.get('type') == 'number' and app_id_prop.get('number'):
-                                existing_games[int(app_id_prop['number'])] = page['id']
-                        
-                        has_more = data.get('has_more', False)
-                        start_cursor = data.get('next_cursor')
-                    else:
-                        logger.error(f"Notion API returned status {response.status}")
-                        break
-                        
-        except Exception as e:
-            logger.error(f"Error fetching existing games: {e}")
-        
-        logger.info(f"Found {len(existing_games)} existing games in Notion")
+                        return await response.json()
+                    if response.status != 429 and not 500 <= response.status < 600:
+                        raise RuntimeError(
+                            f"Notion game lookup failed (HTTP {response.status}); aborting sync"
+                        )
+                    error = f"HTTP {response.status}"
+                    if response.status == 429:
+                        try:
+                            retry_delay = max(retry_delay, float(response.headers.get("Retry-After", "0")))
+                        except ValueError:
+                            pass
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                error = f"{type(exc).__name__}: {exc}"
+
+            if attempt == self.MAX_RETRIES - 1:
+                raise RuntimeError(
+                    f"Notion game lookup failed after {self.MAX_RETRIES} attempts ({error}); aborting sync"
+                )
+            logger.warning("Notion game lookup failed (%s); retrying in %.1fs", error, retry_delay)
+            await asyncio.sleep(retry_delay)
+
+    async def get_existing_games_async(self) -> Dict[int, str]:
+        """Read the complete Notion index before allowing any creates or updates."""
+        existing_games = {}
+        canonical_keys = {}
+        seen_cursors = set()
+        start_cursor = None
+
+        while True:
+            payload = {"page_size": 100}
+            if start_cursor:
+                payload["start_cursor"] = start_cursor
+            data = await self.query_notion_games_page(payload)
+            if not isinstance(data, dict) or not isinstance(data.get("results"), list) or not isinstance(data.get("has_more"), bool):
+                raise RuntimeError("Invalid Notion query response; aborting sync")
+
+            for page in data["results"]:
+                app_id_prop = page.get("properties", {}).get("App ID")
+                if not isinstance(app_id_prop, dict) or app_id_prop.get("type") != "number":
+                    raise RuntimeError("Notion App ID property is missing or not numeric; aborting sync")
+                app_id = app_id_prop.get("number")
+                if app_id is None or app_id == 0:
+                    continue
+                if not isinstance(app_id, (int, float)) or isinstance(app_id, bool) or app_id <= 0 or app_id != int(app_id):
+                    raise RuntimeError("Invalid Notion App ID; aborting sync")
+
+                app_id = int(app_id)
+                page_id = page["id"]
+                # Keep the oldest page as the stable canonical entry when duplicates already exist.
+                key = (page.get("created_time") or "", page_id)
+                if app_id in existing_games:
+                    logger.warning("Duplicate Notion App ID %s found; retaining oldest page for updates", app_id)
+                if app_id not in canonical_keys or key < canonical_keys[app_id]:
+                    canonical_keys[app_id] = key
+                    existing_games[app_id] = page_id
+
+            if not data["has_more"]:
+                break
+            start_cursor = data.get("next_cursor")
+            if not isinstance(start_cursor, str) or not start_cursor or start_cursor in seen_cursors:
+                raise RuntimeError("Incomplete Notion pagination; aborting sync")
+            seen_cursors.add(start_cursor)
+
+        logger.info(f"Found {len(existing_games)} existing games in Notion (complete lookup)")
         return existing_games
-    
+
     async def batch_update_notion(self, game_data_list: List[GameData]) -> Dict:
         """Batch update Notion database with concurrent requests"""
         if not game_data_list:
@@ -404,10 +444,16 @@ class BatchGameProcessor:
         create_batches = []
         update_batches = []
         
-        # Separate into create/update operations
+        # Separate into create/update operations, at most once per Steam App ID.
+        seen_app_ids = set()
         for game_data in game_data_list:
             app_id = game_data.basic_info.get('appid')
-            
+            if not isinstance(app_id, int) or isinstance(app_id, bool) or app_id <= 0:
+                raise RuntimeError("Invalid Steam App ID; aborting sync")
+            if app_id in seen_app_ids:
+                continue
+            seen_app_ids.add(app_id)
+
             if app_id in existing_games:
                 update_batches.append((existing_games[app_id], game_data))
             else:
